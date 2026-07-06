@@ -1,0 +1,18 @@
+# build artifacts
+/git-gpg-sendmail
+/git-gpg-sendmail.exe
+*.test
+*.out
+*.prof
+
+# editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# never commit secrets, signatures, or keyrings
+*.gpg
+*.asc
+secring.*
+*.kbx
