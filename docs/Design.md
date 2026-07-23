@@ -151,18 +151,27 @@ Flags:
   stdout, exit 0. Git never passes them, but the `smtpServerOption`
   route can deliver them by accident — so these success paths also
   drain stdin (see Error Handling).
-- `--verbose` (or env `GGS_DEBUG=1`) — full SMTP dialogue to stderr,
-  AUTH payloads redacted. "Last server reply" alone cannot diagnose
-  client-side causes: `net/smtp`'s auto-appended
-  `BODY=8BITMIME`/`SMTPUTF8` (see SMTP Submission), the PLAIN-vs-LOGIN
-  choice, EHLO-name filtering. Replaces git's `--smtp-debug`.
+- `--verbose` (or env `GGS_DEBUG=1`) — the SMTP dialogue, verbatim,
+  to stderr, AUTH payloads redacted (see SMTP Submission for the tap
+  point that makes it verbatim). "Last server reply" alone cannot
+  diagnose client-side causes: the PLAIN-vs-LOGIN choice, EHLO-name
+  filtering, a TLS-mode/port mismatch that presents as a silent
+  stall. Replaces git's `--smtp-debug`.
 
 Any other flag is an error naming `sendemail.smtpServerOption` as the
 likely source (see Git Integration) — silently ignoring a sendmail
 option could change delivery semantics. `-t` (recipients from headers)
-is deliberately rejected. All non-flag arguments are recipients (the
-SMTP envelope `RCPT TO` list); an empty list is an error, not a
-silent no-op.
+is deliberately rejected. Flags are recognized only until the first
+non-flag argument; it and everything after it are recipients (the
+SMTP envelope `RCPT TO` list), and the flag errors note that flags
+must precede the first recipient. The stop rule is a defense, not a
+convenience: recipients are untrusted (see below), git always places
+them after its own `-i`, and a parser that recognized flag-shaped
+strings anywhere in argv would let a hostile `Cc:` trailer shaped
+like `--help` or `--dry-run` exit 0 with nothing transmitted — git
+would count the patch as sent. Behind the stop rule such a string is
+a recipient and fails address validation loudly. An empty recipient
+list is an error, not a silent no-op.
 
 Envelope sender (`MAIL FROM`): the `-f` value if present, else the
 `From` header address. The header is unfolded first (`net/mail`'s
@@ -183,8 +192,8 @@ workflows, and the whitespace ban is load-bearing for the injection
 defense) and domain-less local parts (`--to=root`, passed through
 verbatim by git) — a fully qualified address is always required, and
 the error says so. The parsed addr-spec, never the raw argv string,
-goes to `MAIL FROM`/`RCPT TO`: `net/smtp` splices addresses into
-`MAIL FROM:<%s>`/`RCPT TO:<%s>` verbatim, rejecting only CR/LF, so
+goes to `MAIL FROM`/`RCPT TO`: the transport splices addresses into
+`MAIL FROM:<%s>`/`RCPT TO:<%s>` verbatim, so
 `a@example.org> AUTH=<>` would inject ESMTP parameters — and
 recipients are untrusted input (`git send-email` harvests them from
 `Cc:` trailers inside patch files, which may come from third parties).
@@ -348,11 +357,12 @@ Why error instead of warn:
 - A broken signature is discovered by the *recipient* — the worst
   failure mode — and a warning buried in `git send-email` output is
   easily missed.
-- 8BITMIME would not save an 8bit body: `net/smtp` auto-adds
-  `BODY=8BITMIME` whenever advertised (no opt-out), but that
-  negotiates only the first hop — a downstream 7-bit hop may still
-  re-encode (RFC 6152 permits it). Against a relay without 8BITMIME,
-  sending 8bit as-is would itself be the protocol violation.
+- 8BITMIME would not save an 8bit body: even if negotiated, it covers
+  only the first hop — a downstream 7-bit hop may still re-encode
+  (RFC 6152 permits it) — and this transport never volunteers the
+  `BODY` parameter at all (see SMTP Submission). Against a relay
+  without 8BITMIME, sending 8bit as-is would itself be the protocol
+  violation.
 - A plain-ASCII `7bit` body *may* happen to be safe, but accepting it
   after a content scan would make acceptance depend on ordinary patch
   content — trailing whitespace in context lines is routine, so series
@@ -560,24 +570,28 @@ Supported:
   **mandatory** upgrade: STARTTLS is issued unconditionally after
   EHLO, and the send hard-fails before `MAIL FROM` if the server does
   not advertise it or the handshake fails — with or without AUTH. The
-  stdlib idiom (upgrade only `if ok, _ := c.Extension("STARTTLS");
-  ok`) is explicitly not acceptable: an on-path attacker strips
+  common idiom (upgrade only when the EHLO response advertises
+  STARTTLS) is explicitly not acceptable: an on-path attacker strips
   STARTTLS from the EHLO response and keeps the session in plaintext,
   and on that path the certificate guarantee below never engages.
+  After the server's 220 to STARTTLS the plaintext reader must hold
+  zero buffered bytes: a buffered byte is data pipelined *before* the
+  security upgrade — the STARTTLS plaintext-injection class — and
+  aborts the session rather than being silently discarded.
 - Implicit TLS (`tls: "implicit"`) — TLS from the first byte (SMTPS,
   typically port 465).
 - The relay's certificate is always verified; no opt-out. "Verified" =
   chain validation plus hostname verification against `smtp.host`:
-  both modes use `tls.Config{ServerName: smtp.host}` (also yields
-  correct SNI). `Client.StartTLS`, unlike `tls.Dial`, does not derive
-  `ServerName` from the connection — an empty `tls.Config` fails the
-  handshake with an error that steers implementers toward
+  both modes hand `tls.Client` a `tls.Config{ServerName: smtp.host}`
+  (also yields correct SNI). `tls.Client`, unlike `tls.Dial`, does not
+  derive `ServerName` from the connection — an empty `tls.Config`
+  fails the handshake with an error that steers implementers toward
   `InsecureSkipVerify`, exactly the opt-out this design forbids.
-- SMTP AUTH — enabled iff `username` is set. Mechanisms: PLAIN and
-  LOGIN (LOGIN is a small custom `smtp.Auth`, still required by some
-  providers). Selection is deterministic: after the TLS upgrade, read
-  the advertised list via `Client.Extension("AUTH")` — the raw EHLO
-  parameter string, split on spaces and matched as whole tokens, ASCII
+- SMTP AUTH — enabled iff `username` is set. Mechanisms: PLAIN
+  (RFC 4616) and LOGIN, both implemented in the transport (a dozen
+  lines each; LOGIN is still required by some providers). Selection
+  is deterministic: the `AUTH` parameter of the post-upgrade EHLO
+  response, split on spaces and matched as whole tokens, ASCII
   case-insensitively (a substring test would mistake Gmail's
   `PLAIN-CLIENTTOKEN` for `PLAIN`) — use PLAIN if advertised, else
   LOGIN, else fail clearly. Defense-in-depth: the transport refuses to
@@ -586,23 +600,43 @@ Supported:
 - OAuth (XOAUTH2) is out of scope; providers that require it (e.g.
   Gmail) work with an app password.
 
-Implementation: the standard library's `net/smtp` — frozen but not
-deprecated; accepted for v1 to preserve zero dependencies. Implicit
-TLS and LOGIN are built on top: a `net.Dialer` dial, the per-operation
-deadline wrapper below, then `tls.Client` + `smtp.NewClient` (plain
-`tls.Dial` accepts neither a dialer nor a pre-wrapped connection).
-That composition order is load-bearing: `smtp.NewClient` detects TLS
-with a concrete type assertion (`_, c.tls = conn.(*tls.Conn)`), and
-that flag is what `Client.Auth` hands to mechanisms as
-`ServerInfo.TLS` — both stdlib PLAIN and this design's plaintext-auth
-guard refuse when false. Wrap the deadline type *around* the
-`*tls.Conn` instead of beneath it, and implicit-TLS AUTH breaks with a
-misleading "unencrypted connection" error over a fully verified
-session. If `net/smtp` becomes limiting, an alternative transport can
-be swapped in behind the `Transport` interface.
+Implementation: SMTP is spoken through `net/textproto` — the stdlib
+layer `net/smtp` is itself built on. `net/smtp` was evaluated and
+rejected for one load-bearing reason: `--verbose`. The dialogue
+exists in plaintext only between the `*tls.Conn` and the
+`textproto.Conn`, and `net/smtp` owns that seam privately — its
+`StartTLS` rebuilds the `textproto.Conn` directly over the fresh
+`*tls.Conn`, and success reply texts are read and discarded inside
+the client — so the full dialogue is unobservable from outside, and
+`--verbose` could only ever be a reconstruction. Speaking through
+textproto puts the `--verbose` tap exactly on that seam in both TLS
+modes (payload redaction during the AUTH exchange is driven by the
+transport's state, not by pattern-matching) and leaves the transport
+in control of every byte it sends. What stays stdlib is the protocol
+mechanics: reply parsing, multiline replies included
+(`textproto.ReadResponse`), and dot-stuffing (`textproto`'s
+`DotWriter` — the same code `net/smtp.Client.Data` uses). What this
+codebase owns is command sequencing only — greeting, EHLO parsing,
+the mandatory STARTTLS upgrade, AUTH, MAIL/RCPT/DATA/QUIT — a small
+deterministic sequence with no byte-level parsing in it, covered
+scenario by scenario by the integration sinks (see Testing).
+Composition: a `net.Dialer` dial, the per-operation deadline wrapper
+below, `tls.Client` over it (immediately for implicit TLS; after the
+STARTTLS 220 for starttls), the `--verbose` tap, then the
+`textproto.Conn`. The transport stays swappable behind the
+`Transport` interface.
 
-Transmission uses `Client.Data`, whose `DotWriter` performs the
-mandatory RFC 5321 §4.5.2 dot-stuffing and emits the terminating
+Owning `MAIL FROM` means no volunteered parameters: the command is
+`MAIL FROM:<addr-spec>` exactly. `BODY=8BITMIME` is never sent — the
+content is 7-bit by precondition (see Transport Robustness) — and
+` SMTPUTF8` is never sent — the envelope is pure ASCII by
+validation — honoring the SHOULD NOT of RFC 6531 §3.4 that
+`net/smtp` would have violated on this tool's behalf (it appends
+both, without opt-out, whenever the server advertises them).
+
+Transmission is the `DATA` command followed by `textproto`'s
+`DotWriter`, which performs the mandatory RFC 5321 §4.5.2
+dot-stuffing and emits the terminating
 `<CRLF>.<CRLF>` — the DotWriter caveat in MIME Assembly forbids
 *relying on it to repair bare LFs*, not bypassing it. Stuffing happens
 after signing and is removed by the receiving server, so the signature
@@ -619,8 +653,9 @@ is "send QUIT instead of DATA". Dropped connections are logged as
 premature closes and count against client reputation on anti-abuse
 relays.
 
-Timeouts: `net/smtp` has none, and a hung relay would hang
-`git send-email` indefinitely. RFC 5321 §4.5.3.2 requires per-command
+Timeouts: neither `net` nor `net/textproto` imposes any by default,
+and a hung relay would hang `git send-email` indefinitely.
+RFC 5321 §4.5.3.2 requires per-command
 timeouts and rules out timing the whole transaction (a session
 deadline would kill a large base64 series mid-`DATA` or be uselessly
 long). So: 30-second dial timeout (`net.Dialer{Timeout: 30s}`), and
@@ -643,25 +678,14 @@ failure is server-reported, and recovery is the same
 resend-the-remainder recipe as the precondition-2 abort, after a wait.
 Accepted for v1 — msmtp users exercise the same pattern daily.
 
-EHLO name: `net/smtp` defaults to `EHLO localhost` — neither of the
-two forms RFC 5321 §2.3.5 permits, and rejected by HELO-filtering
-servers. The client always calls `Client.Hello`: with `smtp.hello`
-when set, else `os.Hostname()`, else an address literal derived from
-the connection's own local address (`conn.LocalAddr()`, per RFC 5321
-§4.1.3, e.g. `[192.0.2.10]` or `[IPv6:2001:db8::1]`) — truthful for
-free, where a hardcoded `[127.0.0.1]` would be as false as the
-`localhost` default. Authenticated submission rarely enforces HELO
+EHLO name: `smtp.hello` when set, else `os.Hostname()`, else an
+address literal derived from the connection's own local address
+(`conn.LocalAddr()`, per RFC 5321 §4.1.3, e.g. `[192.0.2.10]` or
+`[IPv6:2001:db8::1]`) — truthful for free, where a hardcoded
+`[127.0.0.1]`, or the `localhost` many clients default to, is
+neither of the two forms RFC 5321 §2.3.5 permits and is rejected by
+HELO-filtering servers. Authenticated submission rarely enforces HELO
 checks; the config key exists for relays that do.
-
-One more `Client.Mail` auto-append besides 8BITMIME (this one since Go
-1.16): when the server advertises SMTPUTF8, `net/smtp` appends
-` SMTPUTF8` to `MAIL FROM`, no opt-out — volunteering the parameter
-even though this tool enforces pure-ASCII envelopes and 7-bit content,
-against the SHOULD NOT of RFC 6531 §3.4. Accepted for v1: a pure-ASCII
-message flagged SMTPUTF8 relays fine in practice (Postfix drops the
-flag toward non-SMTPUTF8 hops when everything is ASCII). If a relay
-ever rejects it, the escape hatch is issuing `MAIL FROM` via a raw
-`Text.Cmd` instead of `Client.Mail`.
 
 ---
 
@@ -765,9 +789,11 @@ The plaintext is the password verbatim, except one trailing newline
 debug.
 
 In-memory: the password lives in a `[]byte` zeroed after the SMTP
-session. The one copy `net/smtp` forces (its `Auth` implementations
-take a Go `string`) cannot be zeroed — accepted residue of the frozen
-stdlib; the no-plaintext goal is an at-rest guarantee.
+session; the transport's own PLAIN and LOGIN consume it as bytes and
+zero their encoding buffers likewise, so no un-zeroable `string` copy
+exists (a residue the `net/smtp` `Auth` API would have forced).
+Zeroization is best-effort hygiene; the no-plaintext goal is an
+at-rest guarantee.
 
 Passphrase prompts: `gpg-agent` caches per **keygrip**. A default key
 has a signing primary and a separate encryption subkey — the first run
@@ -918,11 +944,10 @@ nothing was transmitted.
 Delivery is all-or-nothing per message: the transport MUST treat any
 rejected `RCPT TO` as fatal and abort before `DATA` (with `QUIT` — see
 SMTP Submission), so the message is delivered to no one. This is a
-requirement on the custom transport, not a library property: at the
-`smtp.Client` level each `Rcpt` is an independent command, and nothing
-in `net/smtp` aborts the transaction for you (only `smtp.SendMail`,
-unusable here, does so internally). `git send-email` then stops the
-series and reports the failure.
+requirement on the transport's sequencing, not a protocol property:
+each `RCPT TO` is an independent SMTP command, and the server happily
+proceeds to `DATA` with whatever subset it accepted. `git send-email`
+then stops the series and reports the failure.
 
 Git's own reporting on the sendmail path is minimal — its
 `close $sm or die $!` does not surface the child's exit status — so
@@ -935,6 +960,9 @@ and text.
 ## Testing
 
 - CLI: unknown-flag and `-t` rejection; empty recipient list;
+  flag-shaped arguments after the first recipient (`--help`,
+  `--dry-run`, `-f`) treated as recipients and rejected by address
+  validation, never acted on as flags;
   envelope-sender resolution with and without `-f` — a folded `From`
   (unfolded before parsing), a multi-mailbox `From` (hard error), a
   missing/unparsable `From` with no `-f` (hard error); rejection of
@@ -952,18 +980,22 @@ and text.
 - SMTP integration: STARTTLS and implicit TLS; PLAIN and LOGIN and the
   PLAIN-before-LOGIN rule, matched token-wise (a sink advertising
   `AUTH PLAIN-CLIENTTOKEN` but not `PLAIN` must not select PLAIN);
-  AUTH over implicit TLS through the deadline wrapper
-  (`ServerInfo.TLS` must be true); refusal to authenticate over
-  plaintext (unit test — the assembled transport cannot reach that
-  path); STARTTLS-downgrade sink (no STARTTLS in EHLO → refusal to
-  send), run in the AUTH-disabled configuration too, where the
-  plaintext-auth backstop cannot mask a regression; partial `RCPT TO`
-  rejection aborts before `DATA` and still sends `QUIT`; `QUIT` sent
-  and awaited on success; negative certificate tests (hostname
-  mismatch, self-signed → refusal, both TLS modes); hung-relay sinks
-  (no greeting; mid-session stall → failure within the per-operation
+  AUTH over implicit TLS through the deadline wrapper; refusal to
+  authenticate over plaintext (unit test — the assembled transport
+  cannot reach that path); STARTTLS-downgrade sink (no STARTTLS in
+  EHLO → refusal to send), run in the AUTH-disabled configuration
+  too, where the plaintext-auth backstop cannot mask a regression; a
+  sink that pipelines plaintext after the STARTTLS 220 → refusal
+  (the buffered-byte injection check); multiline EHLO replies parsed
+  correctly; `MAIL FROM` carries no parameters even when the sink
+  advertises 8BITMIME and SMTPUTF8; partial `RCPT TO` rejection
+  aborts before `DATA` and still sends `QUIT`; `QUIT` sent and
+  awaited on success; negative certificate tests (hostname mismatch,
+  self-signed → refusal, both TLS modes); hung-relay sinks (no
+  greeting; mid-session stall → failure within the per-operation
   timeout); dot-stuffing round-trip (a lone `.` body line reaches the
-  sink byte-identically).
+  sink byte-identically); `--verbose` output matches the sink's byte
+  log verbatim, with the client's AUTH lines redacted.
 - GnuPG interop: `micalg` extraction from `SIG_CREATED`.
 - gpg failures: non-zero exit → nothing sent, error contains gpg
   stderr with `[GNUPG:] ` filtered; executable not found; exit 0
@@ -1019,9 +1051,9 @@ user's own `go build` may legitimately print `(devel)`.
 Version floors:
 
 - **Go**: any recent stable release; nothing newer than
-  `os.UserConfigDir` (Go 1.13) is strictly required, though the
-  SMTPUTF8 note under SMTP Submission describes Go ≥ 1.16 behavior —
-  the effective floor is whatever the released `go.mod` states.
+  `os.UserConfigDir` (Go 1.13) is strictly required — the effective
+  floor is whatever the released `go.mod` states, and CI tests that
+  exact version.
 - **GnuPG**: **2.1+**. The credential/passphrase model — gpg-agent as
   the only passphrase channel in `--batch`, keygrip-based caching — is
   2.1+ behavior; GnuPG 1.4 does not use the agent and is unsupported.
